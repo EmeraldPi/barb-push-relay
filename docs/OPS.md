@@ -48,6 +48,23 @@ For each staging deployment:
    as described below. A `workers.dev` staging hostname does not prove that
    zone-level rules are active.
 
+### Staging handoff checkpoint — 2026-12-03
+
+**Status: BLOCKED — staging was not deployed or verified.** The local
+`npm exec -- wrangler deploy --env staging` attempt stopped before deployment
+because `CLOUDFLARE_API_TOKEN` is not configured. `CLOUDFLARE_ACCOUNT_ID` is
+also unavailable, and no staging URL is configured, so `/health` could not be
+queried. Do not create `relay-v1.0.0-rc.1` until a public deployment SHA passes
+fixture replay and its staging `/health` response is verified.
+
+The owner must provide the Cloudflare account ID as
+`CLOUDFLARE_ACCOUNT_ID` and a deploy-only API token as
+`CLOUDFLARE_API_TOKEN` in the GitHub Actions `staging` environment (or
+authorize a local Wrangler session). Keep the token out of source control.
+After deployment, record the staging base URL and verify `/health` against the
+deployed version. A `workers.dev` URL does not verify zone-level rate limits;
+complete the custom-hostname edge-rule verification before production.
+
 Before a production tag:
 
 1. Complete and record the [privacy logging gate](../PRIVACY.md).
