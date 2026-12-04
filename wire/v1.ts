@@ -127,6 +127,7 @@ export type ApnsMock =
 export interface FixtureStep {
   request: FixtureRequest;
   apnsMock?: ApnsMock;
+  edge?: 'rate_limited';
   response: {
     status: number;
     body: unknown;

@@ -38,6 +38,14 @@ Request:
 requires `Authorization: Bearer <secret>`. Success is HTTP 200
 `{ "ok": true, "sendKey": "<hex>" }`.
 
+`token` must be 64–200 hexadecimal characters (either case). `topic` must
+exactly match one entry in the comma-separated `APNS_ALLOWED_TOPICS` binding;
+entries are trimmed but are otherwise case-sensitive. Malformed JSON or
+parameters return 400 `bad_request`, a missing or incorrect configured bearer
+secret returns 401 `unauthorized`, and a topic outside the allowlist returns
+403 `topic_not_allowed`. If the required current master secret is unset, the
+relay returns an empty 500 response and does not issue a key.
+
 ### `POST /v1/send`
 
 Request fields:
@@ -122,11 +130,25 @@ v1|<kind>|<environment>|<topic>|<lowercase(token)>
 ```
 
 During master-secret rotation, keys derived from
-`RELAY_MASTER_SECRET_PREV` are also accepted. The token must match
-`^[0-9a-f]{64,200}$` case-insensitively, and `topic` must be in
-`APNS_ALLOWED_TOPICS`. The token hash shared with plugin status is SHA-256
-over the UTF-8 bytes of the **lowercase hexadecimal string**, not decoded
-token bytes; leading zeroes are retained. Shared vector:
+`RELAY_MASTER_SECRET_PREV` are also accepted when authenticating send/activity
+requests, but registration always derives and returns a key from the current
+`RELAY_MASTER_SECRET`; the PREV key is never minted by `/v1/register`.
+Send/activity requests with a well-formed but incorrect key return 403
+`invalid_send_key` before any APNs request. The token must match
+`^[0-9a-f]{64,200}$` case-insensitively, and `topic` must exactly match an
+entry in `APNS_ALLOWED_TOPICS`.
+
+For token `"AB"` repeated 32 times, kind `alert`, environment `production`,
+and topic `com.emeraldpi.barb`, the synthetic fixture keys are:
+
+```text
+fixture-current: 94bc689e38d088c3d0f4f7c7e328ebb0fffd2be73dbc882189d9257c25b73f80
+fixture-prev:    11629ed498e6e6c51decc64799c5df52f9a778004c9364506f5cd08ae592ae42
+```
+
+The token hash shared with plugin status is SHA-256 over the UTF-8 bytes of
+the **lowercase hexadecimal string**, not decoded token bytes; leading zeroes
+are retained. Shared vector:
 
 ```text
 token: "AB" repeated 32 times
@@ -144,6 +166,15 @@ Relay-side errors use `{ "ok": false, "error": ... }`:
 | `payload_too_large` | 413 |
 | `rate_limited` | 429 |
 | `apns_unavailable` | 502 |
+
+Rate limiting is an edge responsibility, not a Worker route. Cloudflare zone
+rate limiting rules should reject `/v1/register` at approximately 10 requests
+per minute per source IP and `/v1/send` and `/v1/activity` at approximately
+120 requests per minute per source IP, using separate counters per route. The
+edge rejection body is JSON
+`{ "ok": false, "error": "rate_limited" }`. The Worker does not maintain IP
+counters or issue this edge rejection. See [docs/OPS.md](docs/OPS.md) for the
+rule settings and required production verification.
 
 If APNs was reached, the relay returns HTTP 200 with
 `{ok: apnsStatus === 200, apnsStatus, reason?, apnsId?, retryAfter?}`. APNs
@@ -201,6 +232,11 @@ optional: omitted or `null` means no APNs call is expected. A response object
 `{unreachable: true}` simulates an unreachable upstream. The runner fails if
 the mock is unused or consumed more than once. `response` is the expected
 relay HTTP status and JSON body.
+
+An optional top-level `edge: "rate_limited"` selects the replay runner's
+Cloudflare edge adapter. That adapter returns the configured 429 JSON response
+without invoking the Worker; it is not evidence that a deployed Worker or
+`workers.dev` endpoint has edge rules.
 
 `pluginClass` is the plugin's expected classification:
 `ok | bug | relay-fault | token-dead | re-key | throttled | transient`.
@@ -264,7 +300,9 @@ CORS, and `console.*` is prohibited in `src/`. `wrangler.toml` contains no
 account ID or secret values and has observability disabled. Do not add KV,
 D1, or R2 storage. The APNs payload limit is 4096 UTF-8 bytes.
 
-The Task 1 scaffold implements `GET /health`; register, send, and activity
-routes are added in later implementation tasks. The shared payload builder
-and contract types are available in `wire/v1.ts` so the relay and plugin use
-one serializer and one definition.
+`GET /health` and `POST /v1/register` are implemented. Send/activity requests
+already validate their authentication tuple and reject invalid keys before
+any APNs call; forwarding and successful send/activity handling are added in
+the next implementation task. The shared payload builder and contract types
+are available in `wire/v1.ts` so the relay and plugin use one serializer and
+one definition.

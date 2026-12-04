@@ -114,6 +114,9 @@ function parseStep(value: unknown): FixtureStep {
   if (typeof value.pluginClass !== 'string' || !pluginClasses.has(value.pluginClass as PluginClass)) {
     throw new Error('fixture step has an invalid pluginClass');
   }
+  if (value.edge !== undefined && value.edge !== 'rate_limited') {
+    throw new Error('fixture step has an invalid edge adapter');
+  }
 
   return value as unknown as FixtureStep;
 }
@@ -188,6 +191,7 @@ function createBindings(config?: FixtureConfig): WorkerEnvironment {
   const validated = validateConfig(config);
   return {
     RELAY_MASTER_SECRET: 'fixture-current',
+    APNS_ALLOWED_TOPICS: 'com.emeraldpi.barb',
     ...(validated.registerSecret === undefined
       ? {}
       : { RELAY_REGISTER_SECRET: validated.registerSecret }),
@@ -311,7 +315,13 @@ async function replayStep(
   });
 
   try {
-    const response = await worker.fetch(makeRequest(request), bindings);
+    const response =
+      step.edge === 'rate_limited'
+        ? new Response(JSON.stringify({ ok: false, error: 'rate_limited' }), {
+            status: 429,
+            headers: { 'content-type': 'application/json; charset=utf-8' },
+          })
+        : await worker.fetch(makeRequest(request), bindings);
     expectNoCors(response);
     const responseText = await response.text();
     const body = responseText.length === 0 ? null : JSON.parse(responseText);
@@ -413,6 +423,18 @@ describe('v1 fixture contract', () => {
         steps: [],
       }),
     ).toThrow('sequence fixture steps must be a non-empty array');
+  });
+
+  it('rejects unsupported fixture edge adapters before replay', () => {
+    expect(() =>
+      parseRequestFixture({
+        name: 'unsupported-edge',
+        edge: 'worker-rate-limiter',
+        request: { method: 'POST', path: '/v1/register', headers: {}, body: {} },
+        response: { status: 429, body: { ok: false, error: 'rate_limited' } },
+        pluginClass: 'throttled',
+      }),
+    ).toThrow('fixture step has an invalid edge adapter');
   });
 
   it('starts each configured and unconfigured fixture with fresh bindings', async () => {
