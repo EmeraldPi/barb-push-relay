@@ -1,9 +1,11 @@
 import packageJson from '../package.json';
 import type {
+  ActivityRequest,
   Environment,
   HealthResponse,
   RegisterRequest,
   RelayErrorResponse,
+  SendRequest,
   TargetKind,
 } from '../wire/v1';
 import {
@@ -12,6 +14,11 @@ import {
   isDeviceToken,
   verifySendKey,
 } from './auth';
+import {
+  ApnsPayloadTooLargeError,
+  ApnsUnavailableError,
+  pushToAPNs,
+} from './apns';
 
 export interface WorkerEnvironment {
   RELAY_MASTER_SECRET?: string;
@@ -128,7 +135,7 @@ async function authenticateSendRequest(
   request: Request,
   env: WorkerEnvironment,
   kind: TargetKind,
-): Promise<Response | null> {
+): Promise<{ body: Record<string, unknown> } | Response> {
   const body = await readJsonBody(request);
   if (
     !isRecord(body) ||
@@ -157,7 +164,124 @@ async function authenticateSendRequest(
   );
   if (!isAuthorized) return jsonResponse(invalidSendKey(), 403);
 
-  return null;
+  return { body };
+}
+
+function isAlert(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    typeof value.title === 'string' &&
+    typeof value.body === 'string' &&
+    (value.subtitle === undefined || typeof value.subtitle === 'string')
+  );
+}
+
+function isPushData(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    value.v === 1 &&
+    typeof value.type === 'string' &&
+    typeof value.rid === 'string'
+  );
+}
+
+function isSafeHeaderValue(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    !/[\u0000-\u0008\u000a-\u001f\u007f]/.test(value) &&
+    [...value].every((character) => character.charCodeAt(0) <= 0xff)
+  );
+}
+
+function normalizeSendRequest(
+  body: Record<string, unknown>,
+): SendRequest | null {
+  if (
+    !isPushData(body.data) ||
+    (body.alert !== undefined && !isAlert(body.alert)) ||
+    (body.silent !== undefined && body.silent !== true) ||
+    (body.silent === true && body.alert !== undefined) ||
+    ![
+      body.threadId,
+      body.collapseId,
+      body.interruptionLevel,
+    ].every((field) => field === undefined || typeof field === 'string') ||
+    (body.collapseId !== undefined && !isSafeHeaderValue(body.collapseId))
+  ) {
+    return null;
+  }
+
+  return {
+    token: body.token as string,
+    sendKey: body.sendKey as string,
+    environment: body.environment as Environment,
+    topic: body.topic as string,
+    data: body.data as SendRequest['data'],
+    ...(body.alert === undefined ? {} : { alert: body.alert as SendRequest['alert'] }),
+    ...(body.threadId === undefined ? {} : { threadId: body.threadId as string }),
+    ...(body.collapseId === undefined ? {} : { collapseId: body.collapseId as string }),
+    ...(body.interruptionLevel === undefined
+      ? {}
+      : { interruptionLevel: body.interruptionLevel as string }),
+    ...(body.silent === undefined ? {} : { silent: true }),
+  };
+}
+
+function normalizeActivityRequest(
+  body: Record<string, unknown>,
+): ActivityRequest | null {
+  if (
+    (body.event !== 'start' && body.event !== 'update' && body.event !== 'end') ||
+    !isRecord(body.contentState) ||
+    (body.attributesType !== undefined &&
+      typeof body.attributesType !== 'string') ||
+    (body.attributes !== undefined && !isRecord(body.attributes)) ||
+    (body.alert !== undefined && !isAlert(body.alert)) ||
+    (body.staleDate !== undefined &&
+      (typeof body.staleDate !== 'number' || !Number.isFinite(body.staleDate))) ||
+    (body.dismissalDate !== undefined &&
+      (typeof body.dismissalDate !== 'number' ||
+        !Number.isFinite(body.dismissalDate)))
+  ) {
+    return null;
+  }
+
+  return {
+    token: body.token as string,
+    sendKey: body.sendKey as string,
+    environment: body.environment as Environment,
+    topic: body.topic as string,
+    event: body.event,
+    contentState: body.contentState,
+    ...(body.attributesType === undefined
+      ? {}
+      : { attributesType: body.attributesType }),
+    ...(body.attributes === undefined
+      ? {}
+      : { attributes: body.attributes }),
+    ...(body.alert === undefined ? {} : { alert: body.alert as ActivityRequest['alert'] }),
+    ...(body.staleDate === undefined ? {} : { staleDate: body.staleDate }),
+    ...(body.dismissalDate === undefined
+      ? {}
+      : { dismissalDate: body.dismissalDate }),
+  };
+}
+
+async function forwardToApns(
+  request: SendRequest | ActivityRequest,
+  env: WorkerEnvironment,
+): Promise<Response> {
+  try {
+    return jsonResponse(await pushToAPNs(request, env));
+  } catch (error) {
+    if (error instanceof ApnsPayloadTooLargeError) {
+      return jsonResponse({ ok: false, error: 'payload_too_large' }, 413);
+    }
+    if (error instanceof ApnsUnavailableError) {
+      return jsonResponse({ ok: false, error: 'apns_unavailable' }, 502);
+    }
+    throw error;
+  }
 }
 
 async function readBoundedRequest(request: Request): Promise<Request | null> {
@@ -226,16 +350,22 @@ async function route(
     return register(request, env);
   }
   if (request.method === 'POST' && url.pathname === '/v1/send') {
-    const authError = await authenticateSendRequest(request, env, 'alert');
-    if (authError !== null) return authError;
+    const authenticated = await authenticateSendRequest(request, env, 'alert');
+    if (authenticated instanceof Response) return authenticated;
+    const sendRequest = normalizeSendRequest(authenticated.body);
+    if (sendRequest === null) return jsonResponse(badRequest(), 400);
+    return forwardToApns(sendRequest, env);
   }
   if (request.method === 'POST' && url.pathname === '/v1/activity') {
-    const authError = await authenticateSendRequest(
+    const authenticated = await authenticateSendRequest(
       request,
       env,
       'liveactivity',
     );
-    if (authError !== null) return authError;
+    if (authenticated instanceof Response) return authenticated;
+    const activityRequest = normalizeActivityRequest(authenticated.body);
+    if (activityRequest === null) return jsonResponse(badRequest(), 400);
+    return forwardToApns(activityRequest, env);
   }
 
   return new Response(null, { status: 404 });

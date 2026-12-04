@@ -70,8 +70,9 @@ alert, the APNs JSON has `aps.alert`, `sound: "default"`, and optional
 `thread-id` / `interruption-level`; custom `data` fields are at the JSON
 top level. A silent request has `aps: {"content-available": 1}` and no alert.
 `collapseId` is an APNs request header only and is never included in the JSON
-payload. Token, send key, environment, and topic are transport/authentication
-fields and are never included in the APNs payload.
+payload; values that cannot be represented as an HTTP header return 400
+`bad_request`. Token, send key, environment, and topic are
+transport/authentication fields and are never included in the APNs payload.
 
 `PushData` event shapes:
 
@@ -111,14 +112,20 @@ The APNs JSON contains `aps.timestamp` (seconds supplied by the caller),
 `alert`, `stale-date`, and `dismissal-date`. Absent optional fields are
 omitted.
 
+For both send and activity requests, the relay serializes the shared
+`buildApnsPayload` result once and forwards those JSON bytes to APNs. The
+UTF-8-encoded APNs JSON must be at most 4096 bytes. A larger payload returns
+HTTP 413 `{ "ok": false, "error": "payload_too_large" }` without contacting
+APNs; exactly 4096 bytes is accepted.
+
 APNs forwarding uses the sandbox or production endpoint selected by
-`environment`. Alert requests use `apns-push-type: alert`, priority 10, and
-expiration `now + 1 hour`. Silent requests use `background`, priority 5,
-`content-available: 1`, and no alert. Activities use
-`apns-push-type: liveactivity`, topic `<topic>.push-type.liveactivity`, and
-expiration 0; priority is 5 except an `end` or
-`contentState.phase == "waiting-approval"` request, which uses 10. Provider
-JWTs are cached per isolate and refreshed after 40 minutes.
+`environment`. Non-activity sends use expiration `now + 1 hour`. Alert
+requests use `apns-push-type: alert` and priority 10. Silent requests use
+`background`, priority 5, `content-available: 1`, and no alert. Activities
+use `apns-push-type: liveactivity`, topic
+`<topic>.push-type.liveactivity`, and expiration 0; priority is 5 except an
+`end` or `contentState.phase == "waiting-approval"` request, which uses 10.
+Provider JWTs are cached per isolate and refreshed after 40 minutes.
 
 ## Authentication and responses
 
@@ -300,9 +307,9 @@ CORS, and `console.*` is prohibited in `src/`. `wrangler.toml` contains no
 account ID or secret values and has observability disabled. Do not add KV,
 D1, or R2 storage. The APNs payload limit is 4096 UTF-8 bytes.
 
-`GET /health` and `POST /v1/register` are implemented. Send/activity requests
-already validate their authentication tuple and reject invalid keys before
-any APNs call; forwarding and successful send/activity handling are added in
-the next implementation task. The shared payload builder and contract types
-are available in `wire/v1.ts` so the relay and plugin use one serializer and
-one definition.
+`GET /health`, `POST /v1/register`, `POST /v1/send`, and
+`POST /v1/activity` are implemented. Send/activity requests validate their
+authentication tuple before any APNs call, and relay-side errors remain
+distinct from APNs results. The shared payload builder and contract types are
+available in `wire/v1.ts` so the relay and plugin use one serializer and one
+definition.

@@ -2,6 +2,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import worker from '../src/index';
+import { APNS_FIXTURE_BINDINGS } from './apns-fixture';
 import {
   buildApnsPayload,
   tokenSha256,
@@ -190,6 +191,7 @@ async function readFixtureFiles(directory: string): Promise<unknown[]> {
 function createBindings(config?: FixtureConfig): WorkerEnvironment {
   const validated = validateConfig(config);
   return {
+    ...APNS_FIXTURE_BINDINGS,
     RELAY_MASTER_SECRET: 'fixture-current',
     APNS_ALLOWED_TOPICS: 'com.emeraldpi.barb',
     ...(validated.registerSecret === undefined
@@ -473,8 +475,12 @@ describe('v1 fixture contract', () => {
       expect(
         replay.replays.map((step) => step.apnsCalls),
       ).toEqual(sequence.steps.map((step) => (step.apnsMock == null ? 0 : 1)));
-      expect(replay.bindings.RELAY_REGISTER_SECRET).toBe('sequence-register');
-      expect(Object.hasOwn(replay.bindings, 'RELAY_MASTER_SECRET_PREV')).toBe(false);
+      expect(replay.bindings.RELAY_REGISTER_SECRET).toBe(
+        sequence.config?.registerSecret,
+      );
+      expect(replay.bindings.RELAY_MASTER_SECRET_PREV).toBe(
+        sequence.config?.prevSecret,
+      );
       expect(replay.replays.map((step) => step.clock)).toEqual(
         sequence.steps.map(() => fixtureClock.getTime()),
       );
@@ -498,6 +504,114 @@ describe('v1 fixture contract', () => {
         ],
       }),
     ).toThrow('unknown fixture config key: extra');
+  });
+
+  it('includes every required APNs result, relay error, route, and recovery sequence', async () => {
+    const requestFixtures = (await readFixtureFiles(requestsDirectory)).map(
+      parseRequestFixture,
+    );
+    const sequenceFixtures = (await readFixtureFiles(sequencesDirectory)).map(
+      parseSequenceFixture,
+    );
+    const apnsOutcomes = new Set(
+      requestFixtures.flatMap((fixture) =>
+        fixture.apnsMock !== undefined &&
+        fixture.apnsMock !== null &&
+        'status' in fixture.apnsMock
+          ? [
+              `${fixture.apnsMock.status}:${fixture.apnsMock.reason ?? ''}`,
+            ]
+          : [],
+      ),
+    );
+    const requiredApnsOutcomes = [
+      '200:',
+      '400:BadDeviceToken',
+      '400:DeviceTokenNotForTopic',
+      '400:PayloadTooLarge',
+      '410:Unregistered',
+      '403:ExpiredProviderToken',
+      '403:InvalidProviderToken',
+      '429:TooManyRequests',
+      '500:InternalServerError',
+      '503:ServiceUnavailable',
+    ];
+    expect([...apnsOutcomes].sort()).toEqual([...requiredApnsOutcomes].sort());
+
+    const expectedApnsClasses: Record<string, PluginClass> = {
+      '200:': 'ok',
+      '400:BadDeviceToken': 'token-dead',
+      '400:DeviceTokenNotForTopic': 'token-dead',
+      '400:PayloadTooLarge': 'bug',
+      '410:Unregistered': 'token-dead',
+      '403:ExpiredProviderToken': 'relay-fault',
+      '403:InvalidProviderToken': 'relay-fault',
+      '429:TooManyRequests': 'throttled',
+      '500:InternalServerError': 'transient',
+      '503:ServiceUnavailable': 'transient',
+    };
+    for (const fixture of requestFixtures) {
+      if (
+        fixture.apnsMock !== undefined &&
+        fixture.apnsMock !== null &&
+        'status' in fixture.apnsMock
+      ) {
+        const outcome = `${fixture.apnsMock.status}:${fixture.apnsMock.reason ?? ''}`;
+        expect(fixture.pluginClass, fixture.name).toBe(
+          expectedApnsClasses[outcome],
+        );
+      }
+    }
+
+    const relayErrors = new Set<string>();
+    for (const fixture of requestFixtures) {
+      if (
+        isRecord(fixture.response.body) &&
+        fixture.response.body.ok === false &&
+        typeof fixture.response.body.error === 'string'
+      ) {
+        relayErrors.add(fixture.response.body.error);
+      }
+    }
+    for (const fixture of sequenceFixtures) {
+      for (const step of fixture.steps) {
+        if (
+          isRecord(step.response.body) &&
+          step.response.body.ok === false &&
+          typeof step.response.body.error === 'string'
+        ) {
+          relayErrors.add(step.response.body.error);
+        }
+      }
+    }
+    expect([...relayErrors].sort()).toEqual(
+      [
+        'apns_unavailable',
+        'bad_request',
+        'invalid_send_key',
+        'payload_too_large',
+        'rate_limited',
+        'topic_not_allowed',
+        'unauthorized',
+      ].sort(),
+    );
+
+    const paths = new Set(
+      requestFixtures.map((fixture) => fixture.request.path),
+    );
+    expect(paths).toContain('/v1/register');
+    expect(paths).toContain('/v1/send');
+    expect(paths).toContain('/v1/activity');
+    expect(
+      requestFixtures.find((fixture) => fixture.name === 'send-unknown-fields-ignored'),
+    ).toBeDefined();
+    expect(sequenceFixtures.map((fixture) => fixture.name).sort()).toEqual(
+      [
+        'health-sequence',
+        'invalid-key-register-then-send',
+        'previous-master-send-key-accepted',
+      ].sort(),
+    );
   });
 
   it('feeds a register response sendKey into the next client send request', async () => {
