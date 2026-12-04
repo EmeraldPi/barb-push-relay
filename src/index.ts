@@ -19,8 +19,13 @@ import {
   ApnsUnavailableError,
   pushToAPNs,
 } from './apns';
+import {
+  emitMetric,
+  type AnalyticsEngineDataset,
+} from './metrics';
 
 export interface WorkerEnvironment {
+  METRICS?: AnalyticsEngineDataset;
   RELAY_MASTER_SECRET?: string;
   RELAY_MASTER_SECRET_PREV?: string;
   RELAY_REGISTER_SECRET?: string;
@@ -188,6 +193,7 @@ function isPushData(value: unknown): boolean {
 function isSafeHeaderValue(value: unknown): value is string {
   return (
     typeof value === 'string' &&
+    // eslint-disable-next-line no-control-regex -- reject control characters in APNs header values
     !/[\u0000-\u0008\u000a-\u001f\u007f]/.test(value) &&
     [...value].every((character) => character.charCodeAt(0) <= 0xff)
   );
@@ -371,12 +377,137 @@ async function route(
   return new Response(null, { status: 404 });
 }
 
+function metricRoute(request: Request): string {
+  switch (new URL(request.url).pathname) {
+    case '/health':
+      return 'health';
+    case '/v1/register':
+      return 'register';
+    case '/v1/send':
+      return 'send';
+    case '/v1/activity':
+      return 'activity';
+    default:
+      return 'other';
+  }
+}
+
+async function metricDimensions(
+  request: Request,
+  readBody: boolean,
+): Promise<{
+  route: string;
+  kind: string;
+  environment: string;
+}> {
+  const routeName = metricRoute(request);
+  let body: unknown;
+  if (readBody) {
+    try {
+      body = await request.clone().json();
+    } catch {
+      body = undefined;
+    }
+  }
+
+  let kind = 'other';
+  if (routeName === 'send') kind = 'alert';
+  if (routeName === 'activity') kind = 'liveactivity';
+  if (routeName === 'register' && isRecord(body)) {
+    kind = typeof body.kind === 'string' ? body.kind : 'other';
+  }
+
+  return {
+    route: routeName,
+    kind,
+    environment:
+      isRecord(body) && typeof body.environment === 'string'
+        ? body.environment
+        : 'other',
+  };
+}
+
+async function recordRequestMetric(
+  dimensions: {
+    route: string;
+    kind: string;
+    environment: string;
+  },
+  response: Response,
+  env: WorkerEnvironment,
+): Promise<void> {
+  let body: unknown;
+  try {
+    body = await response.clone().json();
+  } catch {
+    body = undefined;
+  }
+  const responseBody = isRecord(body) ? body : {};
+  const reason =
+    typeof responseBody.reason === 'string'
+      ? responseBody.reason
+      : typeof responseBody.error === 'string'
+        ? responseBody.error
+        : undefined;
+
+  emitMetric(
+    {
+      ...dimensions,
+      httpStatus: response.status,
+      apnsStatus:
+        typeof responseBody.apnsStatus === 'number'
+          ? responseBody.apnsStatus
+          : undefined,
+      reason,
+    },
+    env.METRICS,
+  );
+}
+
 export default {
   async fetch(request: Request, env: WorkerEnvironment): Promise<Response> {
-    const boundedRequest = await readBoundedRequest(request);
-    if (boundedRequest === null) {
-      return jsonResponse(badRequest(), 400);
+    let boundedRequest: Request | null;
+    try {
+      boundedRequest = await readBoundedRequest(request);
+    } catch (error) {
+      const dimensions = await metricDimensions(request, false);
+      emitMetric(
+        {
+          ...dimensions,
+          httpStatus: 500,
+        },
+        env.METRICS,
+      );
+      throw error;
     }
-    return route(boundedRequest, env);
+
+    const metricRequest = boundedRequest ?? request;
+    const dimensions = await metricDimensions(
+      metricRequest,
+      boundedRequest !== null,
+    );
+    let response: Response;
+    try {
+      response =
+        boundedRequest === null
+          ? jsonResponse(badRequest(), 400)
+          : await route(boundedRequest, env);
+    } catch (error) {
+      emitMetric(
+        {
+          ...dimensions,
+          httpStatus: 500,
+        },
+        env.METRICS,
+      );
+      throw error;
+    }
+
+    try {
+      await recordRequestMetric(dimensions, response, env);
+    } catch {
+      // Request accounting is best effort and must not affect the relay.
+    }
+    return response;
   },
 };

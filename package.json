@@ -4,15 +4,24 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=20"
+    "node": ">=20.19.0"
   },
   "scripts": {
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src test scripts eslint.config.js",
+    "check:fixtures": "bash scripts/check-fixture-immutability.sh",
+    "dry-run": "wrangler deploy --dry-run --env staging"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@types/node": "^22.19.0",
+    "eslint": "^10.16.0",
+    "globals": "^16.5.0",
+    "tsx": "^4.20.6",
     "typescript": "^5.9.3",
-    "vitest": "^5.1.2"
+    "typescript-eslint": "^8.74.0",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.171.0"
   }
 }

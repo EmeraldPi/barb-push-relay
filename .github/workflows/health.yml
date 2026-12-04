@@ -1,0 +1,123 @@
+name: Relay health
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: health-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  health:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - name: Install from lockfile
+        run: npm ci
+      - name: Find preceding scheduled run on this branch
+        id: previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run_id="$(gh api --method GET \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/health.yml/runs" \
+            -f "branch=${GITHUB_REF_NAME}" \
+            -f "event=schedule" \
+            -f "status=completed" \
+            -F per_page=50 \
+            --jq '.workflow_runs[0].id // ""')"
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+      - name: Download preceding health probe result
+        if: steps.previous.outputs.run_id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: health-probe
+          run-id: ${{ steps.previous.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: previous-health-probe
+      - name: Probe relay health endpoint
+        id: probe
+        env:
+          RELAY_HEALTH_URL: ${{ vars.RELAY_HEALTH_URL }}
+        run: |
+          mkdir -p health-probe
+          result=failed
+          if [[ -n "$RELAY_HEALTH_URL" ]] &&
+            curl --fail --silent --show-error --max-time 15 \
+              "${RELAY_HEALTH_URL%/}/health" \
+              --output health-probe/response.json &&
+            jq -e '.ok == true and (.contract | index("v1") != null)' \
+              health-probe/response.json > /dev/null; then
+            result=passed
+          fi
+          printf '%s\n' "$result" > health-probe/probe-status.txt
+          echo "Probe result: $result"
+      - name: Query production Analytics Engine metrics
+        id: analytics
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_ANALYTICS_API_TOKEN: ${{ secrets.CLOUDFLARE_ANALYTICS_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          query=$(cat <<'SQL'
+          SELECT
+            index1 AS route,
+            blob1 AS kind,
+            blob2 AS environment,
+            double1 AS httpStatus,
+            double2 AS apnsStatus,
+            blob3 AS reason,
+            sum(_sample_interval) AS requests
+          FROM barb_push_relay
+          WHERE timestamp > NOW() - INTERVAL '15' MINUTE
+          GROUP BY index1, blob1, blob2, double1, double2, blob3
+          FORMAT JSON
+          SQL
+          )
+          curl --fail --silent --show-error --max-time 30 \
+            --request POST \
+            --header "Authorization: Bearer $CLOUDFLARE_ANALYTICS_API_TOKEN" \
+            --header 'Content-Type: text/plain' \
+            --data-binary "$query" \
+            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/analytics_engine/sql" \
+            --output health-query.json
+      - name: Evaluate thresholds and probe history
+        if: always()
+        env:
+          ANALYTICS_OUTCOME: ${{ steps.analytics.outcome }}
+        run: |
+          if [[ "$ANALYTICS_OUTCOME" != "success" ]]; then
+            echo "Analytics Engine query failed; health checks cannot be evaluated." >&2
+            exit 1
+          fi
+          current_probe="$(cat health-probe/probe-status.txt)"
+          previous_probe=unknown
+          if [[ -f previous-health-probe/probe-status.txt ]]; then
+            candidate="$(cat previous-health-probe/probe-status.txt)"
+            if [[ "$candidate" == "passed" || "$candidate" == "failed" ]]; then
+              previous_probe="$candidate"
+            fi
+          fi
+          npm exec -- tsx scripts/check-health.ts \
+            health-query.json "$current_probe" "$previous_probe"
+      - name: Upload health probe result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: health-probe
+          path: health-probe/probe-status.txt
+          if-no-files-found: error
+          retention-days: 1

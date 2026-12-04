@@ -196,7 +196,7 @@ function apnsHeaders(
 
 async function readApnsResult(response: Response): Promise<ApnsResponse> {
   let reason: string | undefined;
-  let responseBody = '';
+  let responseBody: string;
   try {
     responseBody = await response.text();
   } catch {

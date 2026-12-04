@@ -5,3 +5,23 @@ workers_dev = true
 
 [observability]
 enabled = false
+
+[[analytics_engine_datasets]]
+binding = "METRICS"
+dataset = "barb_push_relay"
+
+[env.staging]
+name = "barb-push-relay-staging"
+workers_dev = true
+
+[[env.staging.analytics_engine_datasets]]
+binding = "METRICS"
+dataset = "barb_push_relay_staging"
+
+[env.production]
+name = "barb-push-relay"
+workers_dev = false
+
+[[env.production.analytics_engine_datasets]]
+binding = "METRICS"
+dataset = "barb_push_relay"

@@ -1,5 +1,86 @@
 # Relay operations
 
+## Deploy and verify
+
+The `Deploy` workflow runs the same CI workflow for the commit it will deploy.
+Commits to `main` deploy the `staging` Wrangler environment to workers.dev. A
+production deployment is possible only for an exact stable tag of the form
+`relay-vX.Y.Z`; release-candidate and other prerelease tags are rejected by the
+release gate. The production job uses GitHub's `production` environment, so
+configure required reviewers and restrict its allowed deployment refs to
+relay release tags in repository settings. The workflow's exact `relay-vX.Y.Z`
+check is authoritative and rejects release candidates such as `-rc.1`. Those
+settings are external to this repository and must be verified by the owner.
+Production deploys with workers.dev disabled and attaches the configured custom
+domain.
+
+Configure environment-scoped `CLOUDFLARE_API_TOKEN` secrets and
+`CLOUDFLARE_ACCOUNT_ID` variables for both GitHub environments. Set
+`RELAY_CUSTOM_DOMAIN` in the production environment. Use a deploy-only API
+token. Do not put relay or APNs secrets in GitHub Actions: provision those on
+their respective Workers with `wrangler secret put`. Staging and production
+must have different master secrets and separate Analytics Engine datasets.
+
+Provision these Worker secrets separately on each environment:
+`RELAY_MASTER_SECRET`, `APNS_TEAM_ID`, `APNS_KEY_ID`, `APNS_PRIVATE_KEY`
+(base64-encoded p8), and `APNS_ALLOWED_TOPICS`. Set
+`RELAY_MASTER_SECRET_PREV` only during master-secret rotation;
+`RELAY_REGISTER_SECRET` is optional and unset on the hosted service. Do not
+record secret values in this runbook.
+
+Make the CI `verify` check required for pull requests to `main`. Configure the
+protected production environment with required reviewers and stable-tag
+relay-tag restrictions. The exact workflow gate still rejects all prerelease
+tags before the protected environment is reached. GitHub branch and environment
+protection are account settings, not enforced by files in this repository alone.
+
+For each staging deployment:
+
+1. Confirm the deployed SHA is the `main` commit reported by the completed CI
+   run and that all contract fixtures replayed successfully.
+2. Check the staging `/health` response for `ok: true`, contract `v1`, and the
+   expected version.
+3. Exercise registration and a push to the owner's Debug/sandbox device and
+   TestFlight/production device. Confirm the APNs result and expected
+   Analytics Engine point without recording tokens, keys, or notification
+   bodies.
+4. Verify the configured Cloudflare edge rate limits on the custom hostname
+   as described below. A `workers.dev` staging hostname does not prove that
+   zone-level rules are active.
+
+Before a production tag:
+
+1. Complete and record the [privacy logging gate](../PRIVACY.md).
+2. Confirm production's hostname, Worker secrets, APNs credentials, Analytics
+   Engine dataset, and edge rules are configured independently of staging.
+3. Confirm staging verification and CI passed on the exact commit being
+   tagged. Obtain production-environment approval, then check `/health` and
+   repeat the Debug and TestFlight smoke tests against production.
+4. If verification fails, stop traffic/publishing and restore the last
+   verified Worker deployment and configuration. Record the failed SHA and
+   rollback evidence without including secrets or payloads.
+
+The scheduled `health.yml` workflow checks production metrics every 15 minutes
+and fails on provider-auth/topic/update-frequency failures, more than 5% APNs
+5xx or relay 502 failures among `/v1/send` and `/v1/activity` requests when at
+least 20 such requests are present, or two consecutive failed health probes.
+Failures use normal GitHub Actions notifications; ensure the owner watches
+workflow failures. Set the repository variable `RELAY_HEALTH_URL`, repository
+variable `CLOUDFLARE_ACCOUNT_ID`, and repository secret
+`CLOUDFLARE_ANALYTICS_API_TOKEN` with Account Analytics Read permission. The
+`RELAY_HEALTH_URL` value is the base URL; the workflow appends `/health`. The
+workflow queries the production dataset `barb_push_relay` and stores only the
+probe's `passed`/`failed` result in its short-lived `health-probe` artifact.
+The first failed probe is recorded but does not alert when there is no
+preceding probe artifact. Production dataset rows include both APNs sandbox and
+production requests; the `environment` field describes the APNs endpoint, not
+the deployed Worker.
+
+The datapoint layout is one route index (`index1`), three allowlisted blobs
+(`kind`, `environment`, `reason` in `blob1`–`blob3`), and two bounded statuses
+(`httpStatus`, `apnsStatus` in `double1`–`double2`). Staging uses the separate
+`barb_push_relay_staging` dataset.
+
 ## Cloudflare edge rate limits
 
 Rate limiting is enforced before the Worker by Cloudflare zone-level Rate
@@ -58,4 +139,37 @@ Fixture steps may set top-level `edge: "rate_limited"` to exercise the replay
 runner's edge adapter. The adapter synthesizes the Cloudflare response without
 calling `Worker.fetch`; passing that fixture proves only the replay contract,
 not a real Cloudflare deployment. No Cloudflare zone was inspected or changed
-as part of the relay code implementation.
+as part of this relay code implementation.
+
+## Secret rotation
+
+### Relay master secret
+
+1. Generate a new high-entropy master secret and securely retain the current
+   value for rollback. Never put either value in source control, logs, tickets,
+   or deployment notes.
+2. Set `RELAY_MASTER_SECRET_PREV` to the current value, then set
+   `RELAY_MASTER_SECRET` to the new value. Apply this independently to staging
+   and production.
+3. Verify registration and sends with the owner's Debug/sandbox and
+   TestFlight/production devices. Watch `invalid_send_key` counts settle as
+   clients re-register.
+4. Keep the old secret in `RELAY_MASTER_SECRET_PREV` for 30 days, then remove
+   it. Old derived send keys continue to work during that window.
+
+Rollback by swapping the current and previous secret values back. This accepts
+keys issued under either value while clients converge. If a secret may have
+been exposed, coordinate the rollback and re-registration rather than
+restoring a compromised value.
+
+### APNs signing key
+
+1. Create a replacement APNs key in Apple Developer. Keep the old key active.
+2. Deploy the replacement credentials to staging and verify pushes to both a
+   Debug/sandbox device and a TestFlight/production device.
+3. Deploy to production and repeat both device checks. Keep the old key
+   unrevoked for at least 7 clean days.
+4. Revoke the old Apple key only after those 7 days. If any verification fails
+   before revocation, restore the previous `APNS_KEY_ID` and
+   `APNS_PRIVATE_KEY`; after revocation, create and verify another key instead
+   of relying on rollback to the revoked key.
