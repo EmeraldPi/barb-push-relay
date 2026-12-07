@@ -48,22 +48,25 @@ For each staging deployment:
    as described below. A `workers.dev` staging hostname does not prove that
    zone-level rules are active.
 
-### Staging handoff checkpoint — 2026-12-03
+### Staging handoff checkpoint — 2026-12-07
 
-**Status: BLOCKED — staging was not deployed or verified.** The local
-`npm exec -- wrangler deploy --env staging` attempt stopped before deployment
-because `CLOUDFLARE_API_TOKEN` is not configured. `CLOUDFLARE_ACCOUNT_ID` is
-also unavailable, and no staging URL is configured, so `/health` could not be
-queried. Do not create `relay-v1.0.0-rc.1` until a public deployment SHA passes
-fixture replay and its staging `/health` response is verified.
+**Status: HEALTH RESULT REPORTED; deployment provenance and full handoff remain
+unverified.** The relay owner reported that staging `/health` returned
+`{"ok":true,"contract":["v1"],"version":"0.1.0"}` from commit `8de485c`.
+This matches the local checkout's `main` HEAD and `package.json` version. The
+report is the evidence available for this checkpoint; no staging URL, captured
+response, or CI/deploy run ID was supplied, so this session did not independently
+probe the endpoint.
 
-The owner must provide the Cloudflare account ID as
-`CLOUDFLARE_ACCOUNT_ID` and a deploy-only API token as
-`CLOUDFLARE_API_TOKEN` in the GitHub Actions `staging` environment (or
-authorize a local Wrangler session). Keep the token out of source control.
-After deployment, record the staging base URL and verify `/health` against the
-deployed version. A `workers.dev` URL does not verify zone-level rate limits;
-complete the custom-hostname edge-rule verification before production.
+The local checkout is six commits ahead of the read-only `origin/main` result
+(`8de485c` versus `6e70232`). Therefore the reported SHA is not yet the published
+`origin/main` commit, and the GitHub Actions deployment provenance is not
+established by this health result. The previous statement that staging had not
+been deployed or health-checked is superseded by the owner-reported response;
+do not treat that response as full staging signoff. Before release, verify the
+exact public CI/deployment SHA, fixture replay, both device smoke tests, and the
+custom-hostname edge rules. A `workers.dev` health response does not verify
+zone-level rate limits.
 
 Before a production tag:
 
@@ -76,6 +79,27 @@ Before a production tag:
 4. If verification fails, stop traffic/publishing and restore the last
    verified Worker deployment and configuration. Record the failed SHA and
    rollback evidence without including secrets or payloads.
+
+**Stable-tag status as of 2026-12-07:** `relay-v1.0.0` is pushed at
+`8de485c42c2b50b7fe4a7f66350274f51058f09d`. Production secrets were provisioned
+through Wrangler; the initial production version has `workers_dev=false` and no
+public target. The repository variable `RELAY_CUSTOM_DOMAIN` is set to
+`push.getbarb.app`, and `getbarb.app` is an active zone in the account.
+
+The tag push did not enqueue the Deploy workflow, so run
+[47900161928](https://github.com/EmeraldPi/barb-push-relay/actions/runs/47900161928)
+was manually dispatched against the tag. At 2026-12-07 19:33 UTC it remained
+queued with zero jobs. GitHub Status reported an Actions major outage and
+queue/run delays ([incident](https://stspg.io/cnznxb68y8n8)). No production
+hostname mapping has been attached and production `/health` has not yet been
+verified. After Actions recovers, confirm production health, edge rejection
+behavior, and the production TestFlight smoke before publishing the plugin.
+The [privacy logging gate](../PRIVACY.md) passed on 2026-12-07 with the
+Cloudflare Logpull retention-flag API fault documented as a caveat: the account
+and zone Logpush job lists are empty, and the owner reports no paid-plan
+Log Explorer datasets. The legacy flag remains unverifiable through the API;
+this is not a claim that the flag was observed disabled or that no data is
+collected.
 
 The scheduled `health.yml` workflow checks production metrics every 15 minutes
 and fails on provider-auth/topic/update-frequency failures, more than 5% APNs
