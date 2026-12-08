@@ -14,6 +14,9 @@ dataset = "barb_push_relay"
 name = "barb-push-relay-staging"
 workers_dev = true
 
+[env.staging.vars]
+APNS_ALLOWED_TOPICS = "com.emeraldpi.barb"
+
 [[env.staging.analytics_engine_datasets]]
 binding = "METRICS"
 dataset = "barb_push_relay_staging"
